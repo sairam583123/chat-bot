@@ -1,0 +1,20 @@
+# Local PostgreSQL for the chat app (same setup as your other projects).
+# Port 5435 avoids 5433 (ticket booking) and 5434 (e-commerce).
+name: chat-app
+
+services:
+  postgres:
+    image: postgres:16
+    container_name: chat-postgres
+    environment:
+      POSTGRES_USER: chat
+      POSTGRES_PASSWORD: chat
+      POSTGRES_DB: chat
+    ports:
+      - "5435:5432"
+    volumes:
+      - chat-pgdata:/var/lib/postgresql/data
+    restart: unless-stopped
+
+volumes:
+  chat-pgdata:
