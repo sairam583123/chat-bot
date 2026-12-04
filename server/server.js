@@ -56,6 +56,76 @@ async function pushReceipts(convId) {
   if (r) io.to(convRoom(convId)).to(LISTENERS).emit("receipts", r);
 }
 
+// Save-side bookkeeping shared by text and photo messages: ticks, live delivery, inbox row
+async function publishMessage(msg) {
+  const { convId } = msg;
+  if (msg.sender === "visitor") {
+    if (listenerTabs > 0) await db.markDelivered(convId, "listener");
+  } else {
+    await db.markRead(convId, "listener"); // replying means the listener has read the chat
+    if (visitorTabs.has(convId)) await db.markDelivered(convId, "visitor");
+  }
+  io.to(convRoom(convId)).to(LISTENERS).emit("message", msg);
+  await pushSummary(convId);
+  await pushReceipts(convId);
+}
+
+/* ---------------- Photos in chats ---------------- */
+// Upload = raw image bytes over HTTP (socket messages stay small). The sender proves who they
+// are with their live socket id: a visitor posts into their own chat, a listener into X-Conv-Id.
+const PHOTO_MAX = "3mb";
+const visitorPhotoLimit = site.limit("chat-photo", 10, 10 * 60000); // visitors: 10 photos / 10 min per IP
+const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+
+function photoSender(req, res, next) {
+  const s = io.sockets.sockets.get(String(req.get("X-Socket-Id") || ""));
+  const role = s?.data.role;
+  if (!role) return res.status(401).json({ error: "Chat not connected. Wait a moment and try again." });
+  const convId = role === "listener" ? String(req.get("X-Conv-Id") || "").toLowerCase() : s.data.convId;
+  if (!UUID_RE.test(convId)) return res.status(400).json({ error: "Open a chat first" });
+  req.chat = { sender: role, convId };
+  role === "listener" ? next() : visitorPhotoLimit(req, res, next);
+}
+
+app.post(
+  "/chat/photo",
+  photoSender,
+  express.raw({ type: () => true, limit: PHOTO_MAX }),
+  wrap(async (req, res) => {
+    const { sender, convId } = req.chat;
+    const bytes = Buffer.isBuffer(req.body) ? req.body : null;
+    const mime = bytes && site.sniffImage(bytes); // real file type from its first bytes
+    if (!mime) return res.status(400).json({ error: "Please send a JPG, PNG, WebP or GIF photo" });
+    if (!(await db.conversationExists(convId))) return res.status(404).json({ error: "Chat not found" });
+
+    // Width x height from the browser, only used to reserve the photo's space in the chat
+    const [w, h] = String(req.get("X-Image-Size") || "").split("x").map(Number);
+    const ok = (n) => Number.isInteger(n) && n > 0 && n <= 10000;
+    const size = ok(w) && ok(h) ? { width: w, height: h } : { width: null, height: null };
+
+    const msg = await db.saveMessage(convId, sender, "", { mime, bytes, ...size });
+    await publishMessage(msg);
+    res.json({ ok: true, id: msg.id });
+  }),
+  (err, req, res, next) => {
+    if (err.type === "entity.too.large") return res.status(413).json({ error: "That photo is too large (max 3 MB)" });
+    console.error(err);
+    res.status(500).json({ error: "Couldn't send the photo, try again" });
+  }
+);
+
+app.get("/chat/photo/:id", wrap(async (req, res) => {
+  if (!UUID_RE.test(req.params.id)) return res.sendStatus(404);
+  const photo = await db.getPhoto(req.params.id.toLowerCase());
+  if (!photo) return res.sendStatus(404); // deleted
+  res.set({
+    "Content-Type": photo.mime,
+    "Cache-Control": "private, max-age=31536000, immutable", // browser only, never shared caches
+    "Content-Security-Policy": "default-src 'none'",
+  });
+  res.send(photo.bytes);
+}));
+
 // Wrap async handlers so one failure never crashes the server
 const safe = (fn) => async (...args) => {
   try {
@@ -104,11 +174,7 @@ io.on("connection", (socket) => {
     if (!isVisitor()) return;
     const text = clean(rawText, 1000);
     if (!text) return;
-    const msg = await db.saveMessage(socket.data.convId, "visitor", text);
-    if (listenerTabs > 0) await db.markDelivered(msg.convId, "listener");
-    io.to(convRoom(msg.convId)).to(LISTENERS).emit("message", msg);
-    await pushSummary(msg.convId);
-    await pushReceipts(msg.convId);
+    await publishMessage(await db.saveMessage(socket.data.convId, "visitor", text));
   }));
 
   // The visitor has the chat open and visible: everything so far is read
@@ -172,12 +238,31 @@ io.on("connection", (socket) => {
     const text = clean(data?.text, 1000);
     if (!UUID_RE.test(convId || "") || !text || !(await db.conversationExists(convId))) return;
 
-    const msg = await db.saveMessage(convId, "listener", text);
-    await db.markRead(convId, "listener"); // replying means the listener has read the chat
-    if (visitorTabs.has(convId)) await db.markDelivered(convId, "visitor");
-    io.to(convRoom(convId)).to(LISTENERS).emit("message", msg);
-    await pushSummary(convId);
-    await pushReceipts(convId);
+    await publishMessage(await db.saveMessage(convId, "listener", text));
+  }));
+
+  /* ----- Delete messages (for both sides) ----- */
+  // How many messages a chat has (the delete dialog shows it)
+  socket.on("listener:count", safe(async (convId, ack) => {
+    if (!isListener() || !UUID_RE.test(convId || "")) return ack?.({ ok: false, error: "Not allowed" });
+    ack?.({ ok: true, total: await db.countMessages(convId) });
+  }));
+
+  // Delete the oldest N messages of one chat from the database, or all of them ({ all: true }).
+  // The visitor's and listener's open chats redraw without them straight away.
+  socket.on("listener:delete", safe(async (data, ack) => {
+    const convId = data?.convId;
+    if (!isListener() || !UUID_RE.test(convId || "")) return ack?.({ ok: false, error: "Not allowed" });
+    const count = Number(data?.count);
+    if (!data?.all && (!Number.isInteger(count) || count < 1)) {
+      return ack?.({ ok: false, error: "Enter how many messages to delete" });
+    }
+
+    const deleted = await db.deleteOldestMessages(convId, data?.all ? null : Math.min(count, 1e6));
+    const update = { convId, history: await db.getMessages(convId), receipts: await db.getReceipts(convId) };
+    io.to(convRoom(convId)).to(LISTENERS).emit("messages-deleted", update);
+    await pushSummary(convId); // inbox row: new last message / unread count
+    ack?.({ ok: true, deleted, left: await db.countMessages(convId) });
   }));
 
   socket.on("listener:typing", (data) => {

@@ -3,6 +3,10 @@
 //
 // Ticks (✓ sent, ✓✓ delivered, blue ✓✓ read) cost 4 numbers per conversation,
 // never anything per message: "the reader has received / read everything up to message id X".
+//
+// Photos live in chat_media, linked to their message with ON DELETE CASCADE:
+// deleting a message deletes its photo too.
+const crypto = require("crypto");
 const { Pool } = require("pg");
 
 const HISTORY_LIMIT = 200;
@@ -19,6 +23,7 @@ const COLS = {
 const mem = {
   conversations: new Map(), // id -> { id, name, createdAt, last_read_id, visitor_read_id, ... }
   messages: new Map(), // convId -> [msg]
+  photos: new Map(), // photo id -> { mime, bytes }
   settings: new Map(), // key -> value
   nextId: 1,
 };
@@ -63,6 +68,19 @@ async function init() {
       created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
     );
     CREATE INDEX IF NOT EXISTS chat_messages_conv_idx ON chat_messages (conversation_id, id);
+
+    -- Photos sent in chats (one per photo message). Deleting the message deletes the photo.
+    CREATE TABLE IF NOT EXISTS chat_media (
+      id              UUID PRIMARY KEY,
+      conversation_id UUID NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+      message_id      BIGINT NOT NULL UNIQUE REFERENCES chat_messages(id) ON DELETE CASCADE,
+      mime            VARCHAR(40) NOT NULL,
+      bytes           BYTEA NOT NULL,
+      size            INTEGER NOT NULL,
+      width           INTEGER,
+      height          INTEGER,
+      created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
 
     CREATE TABLE IF NOT EXISTS settings (
       key   VARCHAR(50) PRIMARY KEY,
@@ -118,6 +136,7 @@ async function listConversations(onlyId = null) {
           createdAt: c.createdAt,
           lastId: last?.id ?? null,
           lastText: last?.text ?? null,
+          lastImage: !!last?.image,
           lastSender: last?.sender ?? null,
           lastAt: last?.time ?? null,
           unread: msgs.filter((m) => m.sender === "visitor" && m.id > c.last_read_id).length,
@@ -131,12 +150,15 @@ async function listConversations(onlyId = null) {
   const { rows } = await pool.query(
     `SELECT c.id, c.name, c.created_at, c.visitor_read_id, c.visitor_delivered_id,
             m.id AS last_id, m.text AS last_text, m.sender AS last_sender, m.created_at AS last_at,
+            m.has_image AS last_image,
             (SELECT count(*) FROM chat_messages u
               WHERE u.conversation_id = c.id AND u.sender = 'visitor' AND u.id > c.last_read_id) AS unread
        FROM conversations c
        LEFT JOIN LATERAL (
-         SELECT id, text, sender, created_at FROM chat_messages
-          WHERE conversation_id = c.id ORDER BY id DESC LIMIT 1
+         SELECT x.id, x.text, x.sender, x.created_at,
+                EXISTS (SELECT 1 FROM chat_media p WHERE p.message_id = x.id) AS has_image
+           FROM chat_messages x
+          WHERE x.conversation_id = c.id ORDER BY x.id DESC LIMIT 1
        ) m ON true
       WHERE $1::uuid IS NULL OR c.id = $1::uuid
       ORDER BY COALESCE(m.created_at, c.created_at) DESC
@@ -149,6 +171,7 @@ async function listConversations(onlyId = null) {
     createdAt: new Date(r.created_at).getTime(),
     lastId: r.last_id ? Number(r.last_id) : null,
     lastText: r.last_text,
+    lastImage: !!r.last_image,
     lastSender: r.last_sender,
     lastAt: r.last_at ? new Date(r.last_at).getTime() : null,
     unread: Number(r.unread),
@@ -234,16 +257,37 @@ async function getReceipts(convId) {
 
 /* ================= Messages ================= */
 
-async function saveMessage(convId, sender, text) {
+// photo (optional) = { mime, bytes, width, height }: a photo message, saved in one statement
+async function saveMessage(convId, sender, text, photo = null) {
   if (!pool) {
     const msg = { id: mem.nextId++, convId, sender, text, time: Date.now() };
+    if (photo) {
+      const id = crypto.randomUUID();
+      mem.photos.set(id, { mime: photo.mime, bytes: photo.bytes });
+      msg.image = { id, w: photo.width, h: photo.height };
+    }
     mem.messages.get(convId).push(msg);
     return msg;
   }
+  if (!photo) {
+    const { rows } = await pool.query(
+      `INSERT INTO chat_messages (conversation_id, sender, text) VALUES ($1, $2, $3)
+       RETURNING id, conversation_id, sender, text, created_at`,
+      [convId, sender, text]
+    );
+    return toMessage(rows[0]);
+  }
   const { rows } = await pool.query(
-    `INSERT INTO chat_messages (conversation_id, sender, text) VALUES ($1, $2, $3)
-     RETURNING id, conversation_id, sender, text, created_at`,
-    [convId, sender, text]
+    `WITH msg AS (
+       INSERT INTO chat_messages (conversation_id, sender, text) VALUES ($1::uuid, $2, $3)
+       RETURNING id, conversation_id, sender, text, created_at
+     ), photo AS (
+       INSERT INTO chat_media (id, conversation_id, message_id, mime, bytes, size, width, height)
+       SELECT $4::uuid, $1::uuid, msg.id, $5::varchar, $6::bytea, $7::int, $8::int, $9::int FROM msg
+       RETURNING id, width, height
+     )
+     SELECT msg.*, photo.id AS image_id, photo.width AS image_w, photo.height AS image_h FROM msg, photo`,
+    [convId, sender, text, crypto.randomUUID(), photo.mime, photo.bytes, photo.bytes.length, photo.width, photo.height]
   );
   return toMessage(rows[0]);
 }
@@ -252,22 +296,60 @@ async function getMessages(convId) {
   if (!pool) return (mem.messages.get(convId) || []).slice(-HISTORY_LIMIT);
   const { rows } = await pool.query(
     `SELECT * FROM (
-       SELECT id, conversation_id, sender, text, created_at FROM chat_messages
-        WHERE conversation_id = $1 ORDER BY id DESC LIMIT $2
+       SELECT m.id, m.conversation_id, m.sender, m.text, m.created_at,
+              p.id AS image_id, p.width AS image_w, p.height AS image_h
+         FROM chat_messages m
+         LEFT JOIN chat_media p ON p.message_id = m.id
+        WHERE m.conversation_id = $1 ORDER BY m.id DESC LIMIT $2
      ) t ORDER BY id`,
     [convId, HISTORY_LIMIT]
   );
   return rows.map(toMessage);
 }
 
+// The photo's bytes, for GET /chat/photo/:id
+async function getPhoto(id) {
+  if (!pool) return mem.photos.get(id) || null;
+  const { rows } = await pool.query("SELECT mime, bytes FROM chat_media WHERE id = $1", [id]);
+  return rows[0] || null;
+}
+
+async function countMessages(convId) {
+  if (!pool) return (mem.messages.get(convId) || []).length;
+  const { rows } = await pool.query("SELECT count(*) AS n FROM chat_messages WHERE conversation_id = $1", [convId]);
+  return Number(rows[0].n);
+}
+
+// Delete the OLDEST `count` messages of one chat (the top of the thread first), with their photos.
+// count = null deletes all of them. Returns how many were deleted.
+async function deleteOldestMessages(convId, count) {
+  if (!pool) {
+    const msgs = mem.messages.get(convId);
+    if (!msgs) return 0;
+    const removed = msgs.splice(0, count ?? msgs.length);
+    for (const m of removed) if (m.image) mem.photos.delete(m.image.id);
+    return removed.length;
+  }
+  // chat_media rows go too (ON DELETE CASCADE)
+  const { rowCount } = await pool.query(
+    `DELETE FROM chat_messages WHERE id IN (
+       SELECT id FROM chat_messages WHERE conversation_id = $1 ORDER BY id LIMIT $2
+     )`,
+    [convId, count] // LIMIT NULL = no limit
+  );
+  return rowCount;
+}
+
 function toMessage(row) {
-  return {
+  const msg = {
     id: Number(row.id),
     convId: row.conversation_id,
     sender: row.sender,
     text: row.text,
     time: new Date(row.created_at).getTime(),
   };
+  if (row.image_id) msg.image = { id: row.image_id, w: row.image_w, h: row.image_h };
+  return msg;
 }
 
 /* ================= Settings (e.g. listener name) ================= */
@@ -301,4 +383,7 @@ module.exports = {
   getReceipts,
   saveMessage,
   getMessages,
+  getPhoto,
+  countMessages,
+  deleteOldestMessages,
 };

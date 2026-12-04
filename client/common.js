@@ -62,6 +62,192 @@ window.Chat = (() => {
     span.setAttribute("aria-label", TICK_LABEL[state]);
   }
 
+  /* ---------- Links in messages ---------- */
+  // http(s)://… and www.… become clickable links; everything else stays plain text.
+  // Built with DOM nodes (never innerHTML), so a message can't inject HTML.
+  const URL_RE = /\b(?:https?:\/\/|www\.)[^\s<>"]+/gi;
+
+  // Leave sentence punctuation outside the link: "see example.com." / "(https://example.com)".
+  // A ")" stays only if it closes a "(" inside the link, e.g. wiki/Foo_(bar)
+  const count = (s, ch) => s.split(ch).length - 1;
+  function trimUrl(raw) {
+    for (;;) {
+      const end = raw.slice(-1);
+      if (/[.,!?;:'"]/.test(end) || (end === ")" && count(raw, ")") > count(raw, "("))) raw = raw.slice(0, -1);
+      else return raw;
+    }
+  }
+
+  function linkify(el, text) {
+    let last = 0;
+    for (const m of text.matchAll(URL_RE)) {
+      const raw = trimUrl(m[0]);
+      let url;
+      try {
+        url = new URL(/^https?:\/\//i.test(raw) ? raw : "https://" + raw);
+      } catch {
+        continue; // not a real link: stays plain text
+      }
+      if (m.index > last) el.append(text.slice(last, m.index));
+      const a = document.createElement("a");
+      a.href = url.href;
+      a.textContent = raw;
+      a.target = "_blank"; // new tab: never navigate away from the chat (or inside the popup)
+      a.rel = "noopener noreferrer";
+      el.append(a);
+      last = m.index + raw.length;
+    }
+    if (last < text.length) el.append(text.slice(last));
+  }
+
+  /* ---------- Photos ---------- */
+  const PHOTO_MAX_SIDE = 1600; // px, longest side after shrinking
+  const PHOTO_MAX_BYTES = 2.5 * 1024 * 1024; // the server accepts up to 3 MB
+
+  // Shrink in the browser (fast uploads, small database) and re-encode as JPEG.
+  // Re-encoding also drops hidden photo data such as GPS location.
+  async function preparePhoto(file) {
+    if (file.type && !file.type.startsWith("image/")) throw new Error("Please choose a photo");
+    let bmp;
+    try {
+      bmp = await createImageBitmap(file); // follows the photo's rotation (EXIF)
+    } catch {
+      throw new Error("This photo format isn't supported. Try a JPG or PNG.");
+    }
+    // Small GIFs are sent as they are, so they keep their animation
+    if (file.type === "image/gif" && file.size <= PHOTO_MAX_BYTES) {
+      const out = { blob: file, width: bmp.width, height: bmp.height };
+      bmp.close();
+      return out;
+    }
+    const scale = Math.min(1, PHOTO_MAX_SIDE / Math.max(bmp.width, bmp.height));
+    const width = Math.max(1, Math.round(bmp.width * scale));
+    const height = Math.max(1, Math.round(bmp.height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#fff"; // transparent PNGs get a white background
+    ctx.fillRect(0, 0, width, height);
+    ctx.drawImage(bmp, 0, 0, width, height);
+    bmp.close();
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.85));
+    if (!blob) throw new Error("Couldn't read this photo");
+    if (blob.size > PHOTO_MAX_BYTES) throw new Error("This photo is too large");
+    return { blob, width, height };
+  }
+
+  // Attach button + hidden file input + paste into the message box.
+  // getHeaders() -> extra request headers (who is sending), or null to cancel.
+  function setupPhotoPicker({ button, input, textarea, getHeaders, onError }) {
+    let busy = false;
+
+    async function send(file) {
+      if (busy || !file) return;
+      const headers = getHeaders();
+      if (!headers) return;
+      busy = true;
+      button.disabled = true;
+      button.classList.add("busy");
+      try {
+        const { blob, width, height } = await preparePhoto(file);
+        let res;
+        try {
+          res = await fetch("/chat/photo", {
+            method: "POST",
+            headers: { "Content-Type": blob.type || "application/octet-stream", "X-Image-Size": `${width}x${height}`, ...headers },
+            body: blob,
+          });
+        } catch {
+          throw new Error("Can't reach the server. Try again.");
+        }
+        if (!res.ok) throw new Error((await res.json().catch(() => null))?.error || "Couldn't send the photo");
+        // The photo arrives back as a normal "message" event, like a text message
+      } catch (err) {
+        onError(err.message || "Couldn't send the photo");
+      } finally {
+        busy = false;
+        button.disabled = false;
+        button.classList.remove("busy");
+      }
+    }
+
+    button.addEventListener("pointerdown", (e) => e.preventDefault()); // keep the phone keyboard as it is
+    button.addEventListener("click", () => input.click());
+    input.addEventListener("change", () => {
+      const file = input.files[0];
+      input.value = ""; // the same photo can be picked again
+      send(file);
+    });
+    // Paste a screenshot / copied image straight into the message box
+    textarea.addEventListener("paste", (e) => {
+      const file = [...(e.clipboardData?.files || [])].find((f) => f.type.startsWith("image/"));
+      if (file) {
+        e.preventDefault();
+        send(file);
+      }
+    });
+  }
+
+  // Full-screen photo viewer (click anywhere or Esc to close)
+  let viewer = null;
+  function openPhoto(src) {
+    if (!viewer) {
+      viewer = document.createElement("div");
+      viewer.className = "viewer";
+      viewer.hidden = true;
+      viewer.setAttribute("role", "dialog");
+      viewer.setAttribute("aria-modal", "true");
+      viewer.setAttribute("aria-label", "Photo");
+      viewer.innerHTML = `
+        <button type="button" class="viewer-close" aria-label="Close photo">
+          <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+        <img alt="Photo" />`;
+      viewer.addEventListener("click", (e) => e.target.tagName !== "IMG" && closePhoto());
+      // Capture phase: Esc closes the photo first, not the whole chat popup
+      window.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && !viewer.hidden) {
+          e.stopPropagation();
+          closePhoto();
+        }
+      }, true);
+      document.body.append(viewer);
+    }
+    viewer.querySelector("img").src = src;
+    viewer.hidden = false;
+    viewer.querySelector(".viewer-close").focus();
+  }
+  function closePhoto() {
+    if (viewer) viewer.hidden = true;
+  }
+
+  // The photo inside a message bubble. Width/height reserve its space before it loads,
+  // so the chat doesn't jump while scrolling.
+  function photoEl(image) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "photo-btn";
+    btn.setAttribute("aria-label", "Open photo");
+    const img = document.createElement("img");
+    img.alt = "Photo";
+    img.decoding = "async";
+    if (image.w && image.h) {
+      img.width = image.w;
+      img.height = image.h;
+    }
+    img.src = "/chat/photo/" + encodeURIComponent(image.id);
+    img.addEventListener("error", () => {
+      const gone = document.createElement("div");
+      gone.className = "photo-missing";
+      gone.textContent = "Photo unavailable";
+      btn.replaceWith(gone);
+    });
+    btn.append(img);
+    btn.addEventListener("click", () => openPhoto(img.src));
+    return btn;
+  }
+
   /* ---------- Message thread ---------- */
   // isMine(msg) -> boolean, avatarName(msg) -> name for the other side's avatar,
   // tickFor(msg) -> "sent" | "delivered" | "read" for my own messages
@@ -103,10 +289,14 @@ window.Chat = (() => {
       row.className = "row" + (mine ? " mine" : "") + (cont ? " cont" : "") + (animate ? " new" : "");
 
       const bubble = document.createElement("div");
-      bubble.className = "bubble";
-      const text = document.createElement("div");
-      text.className = "text";
-      text.textContent = msg.text; // textContent keeps it safe from HTML injection
+      bubble.className = "bubble" + (msg.image ? " photo" : "");
+      if (msg.image) bubble.append(photoEl(msg.image));
+      if (msg.text) {
+        const text = document.createElement("div");
+        text.className = "text";
+        linkify(text, msg.text); // links clickable, the rest as plain text (safe from HTML injection)
+        bubble.append(text);
+      }
       const time = document.createElement("div");
       time.className = "time";
       time.textContent = timeLabel(msg.time);
@@ -116,7 +306,7 @@ window.Chat = (() => {
         time.append(span);
         ticks.push({ msg, span });
       }
-      bubble.append(text, time);
+      bubble.append(time);
 
       if (mine) row.append(bubble);
       else row.append(avatarEl(avatarName(msg)), bubble);
@@ -231,5 +421,8 @@ window.Chat = (() => {
   const tickState = (id, readUpTo, deliveredUpTo) =>
     id <= readUpTo ? "read" : id <= deliveredUpTo ? "delivered" : "sent";
 
-  return { store, isTouch, avatarEl, shortTime, createThread, attachScrollHelper, setupComposer, setTick, tickState };
+  return {
+    store, isTouch, avatarEl, shortTime, createThread, attachScrollHelper, setupComposer, setupPhotoPicker,
+    setTick, tickState,
+  };
 })();

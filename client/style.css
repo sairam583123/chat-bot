@@ -254,6 +254,18 @@ input, textarea { font: inherit; color: inherit; }
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+/* Links in messages (made clickable in common.js) */
+.text a {
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
+}
+.text a:hover { text-decoration-thickness: 2px; }
+.row:not(.mine) .text a { color: var(--primary); }
+@media (prefers-color-scheme: dark) {
+  .row:not(.mine) .text a { color: #a5b4fc; }
+}
 .time {
   display: flex; align-items: center; justify-content: flex-end; gap: 3px;
   font-size: 11px; margin-top: 2px;
@@ -337,6 +349,66 @@ input, textarea { font: inherit; color: inherit; }
 }
 .send-btn:active:not(:disabled) { transform: scale(0.9); }
 .send-btn:disabled { opacity: 0.35; cursor: default; }
+
+/* Attach-photo button: spins while a photo is being sent */
+.attach-btn { width: 44px; height: 44px; }
+.attach-btn:disabled { cursor: default; }
+.attach-btn.busy svg { opacity: 0; }
+.attach-btn.busy::after {
+  content: ""; position: absolute; inset: 0; margin: auto;
+  width: 20px; height: 20px; border-radius: 50%;
+  border: 2.5px solid color-mix(in srgb, var(--primary) 30%, transparent);
+  border-top-color: var(--primary);
+  animation: spin 0.8s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* ---------- Photos in messages ---------- */
+.bubble.photo { padding: 4px; }
+.bubble.photo .text { padding: 6px 8px 0; }
+.bubble.photo .time { padding: 2px 6px 1px; }
+.photo-btn {
+  display: block; padding: 0;
+  border-radius: calc(var(--radius) - 4px);
+  overflow: hidden;
+  background: color-mix(in srgb, currentColor 10%, transparent); /* shows while loading */
+}
+.photo-btn img {
+  display: block;
+  width: 240px; max-width: 100%;
+  height: auto; max-height: 320px;
+  object-fit: cover;
+}
+.photo-missing {
+  width: 200px; padding: 28px 12px;
+  border-radius: calc(var(--radius) - 4px);
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  font-size: 13px; text-align: center; opacity: 0.8;
+}
+
+/* Full-screen photo viewer */
+.viewer {
+  position: fixed; inset: 0; z-index: 60;
+  display: grid; place-items: center;
+  padding: 16px;
+  background: rgba(0, 0, 0, 0.92);
+  animation: fade-in 0.15s ease-out;
+}
+.viewer[hidden] { display: none; }
+.viewer img {
+  max-width: 100%; max-height: 100%;
+  border-radius: 8px;
+  object-fit: contain;
+}
+.viewer-close {
+  position: absolute; top: calc(10px + env(safe-area-inset-top)); right: 10px;
+  width: 44px; height: 44px;
+  display: grid; place-items: center;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.12); color: #fff;
+}
+.viewer-close:hover { background: rgba(255, 255, 255, 0.22); }
+@keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
 
 /* =========================================================
    Listener inbox
@@ -489,6 +561,49 @@ input, textarea { font: inherit; color: inherit; }
 .listener-app:not(.has-active) .thread > :not(.thread-empty) { display: none !important; }
 .listener-app.has-active .thread-empty { display: none; }
 
+/* ---------- Delete messages dialog (listener) ---------- */
+.icon-btn.icon-danger:hover { color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }
+
+.sheet {
+  margin: auto;
+  width: min(420px, calc(100% - 32px));
+  padding: 22px 20px 18px;
+  border: 1px solid var(--border);
+  border-radius: 22px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow-lg);
+}
+.sheet[open] { animation: rise 0.2s ease-out; }
+.sheet::backdrop { background: rgba(10, 12, 20, 0.55); }
+.sheet h3 { font-size: 19px; font-weight: 700; letter-spacing: -0.01em; margin-bottom: 4px; }
+.sheet-text { color: var(--muted); font-size: 14px; line-height: 1.45; margin-bottom: 18px; }
+.sheet-label { display: block; font-size: 14px; font-weight: 600; margin-bottom: 8px; }
+.sheet-row { display: flex; gap: 8px; }
+.sheet-row input {
+  flex: 1; min-width: 0; height: 48px; padding: 0 14px;
+  font-size: 16px; /* 16px stops iOS from zooming in */
+  border-radius: 12px; border: 1.5px solid var(--border);
+  background: var(--surface-2); outline: none;
+  transition: border-color 0.15s, background 0.15s;
+}
+.sheet-row input:focus { border-color: var(--primary); background: var(--surface); }
+.chip-btn {
+  height: 48px; padding: 0 18px;
+  border-radius: 12px; border: 1.5px solid var(--border);
+  font-weight: 600;
+}
+.chip-btn:hover { background: var(--surface-2); }
+.sheet-hint { font-size: 13px; color: var(--muted); line-height: 1.4; margin-top: 8px; min-height: 18px; }
+.sheet-warn { font-size: 13px; color: var(--danger); line-height: 1.4; margin-top: 10px; }
+.sheet .error { margin-top: 6px; min-height: 0; }
+.sheet-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.btn-ghost, .btn-danger { height: 44px; padding: 0 18px; border-radius: 12px; font-weight: 600; font-size: 15px; }
+.btn-ghost:hover { background: var(--surface-2); }
+.btn-danger { background: var(--danger); color: #fff; transition: filter 0.15s, opacity 0.15s; }
+.btn-danger:hover:not(:disabled) { filter: brightness(1.08); }
+.btn-danger:disabled { opacity: 0.45; cursor: default; }
+
 /* ---------- Toast ---------- */
 .toast {
   position: fixed; left: 50%; bottom: calc(24px + env(safe-area-inset-bottom));
@@ -518,6 +633,7 @@ input, textarea { font: inherit; color: inherit; }
   }
   .messages { padding: 16px 24px 20px; }
   .bubble { max-width: min(62%, 560px); }
+  .photo-btn img { width: 300px; max-height: 380px; }
   .composer { padding: 12px 20px; }
   .scroll-btn { right: 24px; bottom: 88px; }
 
@@ -552,6 +668,7 @@ input, textarea { font: inherit; color: inherit; }
 .theme-gold .logo,
 .theme-gold .avatar.brand { color: #17130b; }
 .theme-gold .tick.read { color: #0e5a8a; }
+.theme-gold .row:not(.mine) .text a { color: var(--primary); }
 
 /* =========================================================
    Embedded in the website popup (chat.html?embed=1)

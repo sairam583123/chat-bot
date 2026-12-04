@@ -73,6 +73,27 @@ setupComposer({
   onTyping: (on) => socket.emit("visitor:typing", on),
 });
 
+// Photos: attach button or paste. The server checks this tab's live chat connection.
+Chat.setupPhotoPicker({
+  button: $("photo-btn"),
+  input: $("photo-input"),
+  textarea: $("message-input"),
+  getHeaders: () => {
+    if (!me) return null;
+    if (!socket.connected) return toast("Reconnecting… try again in a moment"), null;
+    return { "X-Socket-Id": socket.id };
+  },
+  onError: toast,
+});
+
+function toast(text) {
+  const t = document.createElement("div");
+  t.className = "toast";
+  t.textContent = text;
+  document.body.appendChild(t);
+  setTimeout(() => t.remove(), 2600);
+}
+
 /* ============ Join ============ */
 function join(name, id, { silent = false } = {}) {
   el.joinBtn.disabled = true;
@@ -179,6 +200,13 @@ socket.on("receipts", (r) => {
   receipts = { ...r, visitorRead: Math.max(r.visitorRead, receipts.visitorRead) };
   thread.refreshTicks();
   sendUnread(); // read in another tab -> clear the badge here too
+});
+
+// The listener deleted messages from this chat: redraw it without them
+socket.on("messages-deleted", (res) => {
+  if (!me || res.convId !== me.id) return;
+  loadChat(res);
+  scroller.reset();
 });
 
 // The listener renamed themselves: update the header and avatars in the chat

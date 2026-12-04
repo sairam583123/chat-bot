@@ -1,6 +1,7 @@
 // Listener inbox: every visitor's private chat, reply to each one separately.
-const { store, isTouch, avatarEl, shortTime, createThread, attachScrollHelper, setupComposer, setTick, tickState } =
-  Chat;
+const {
+  store, isTouch, avatarEl, shortTime, createThread, attachScrollHelper, setupComposer, setupPhotoPicker, setTick, tickState,
+} = Chat;
 const socket = io();
 const $ = (id) => document.getElementById(id);
 
@@ -45,6 +46,19 @@ const composer = setupComposer({
   sendBtn: $("send-btn"),
   onSend: (text) => activeId && socket.emit("listener:message", { convId: activeId, text }),
   onTyping: (on) => activeId && socket.emit("listener:typing", { convId: activeId, typing: on }),
+});
+
+// Photos into the open chat: attach button or paste
+setupPhotoPicker({
+  button: $("photo-btn"),
+  input: $("photo-input"),
+  textarea: el.input,
+  getHeaders: () => {
+    if (!activeId) return null;
+    if (!socket.connected) return toast("Reconnecting… try again in a moment"), null;
+    return { "X-Socket-Id": socket.id, "X-Conv-Id": activeId };
+  },
+  onError: toast,
 });
 
 /* ============ Login ============ */
@@ -130,14 +144,15 @@ function renderList() {
     if (typing.has(c.id)) {
       preview.textContent = "typing…";
       preview.classList.add("typing");
-    } else if (c.lastText) {
+    } else if (c.lastId) {
+      const last = c.lastImage ? "📷 Photo" : c.lastText;
       if (c.lastSender === "listener") {
         // Like WhatsApp: tick before your own last message
         const tick = document.createElement("span");
         setTick(tick, tickState(c.lastId, c.visitorRead, c.visitorDelivered));
-        preview.append(tick, "You: " + c.lastText);
+        preview.append(tick, "You: " + last);
       } else {
-        preview.textContent = c.lastText;
+        preview.textContent = last;
       }
     } else {
       preview.textContent = "New visitor · no messages yet";
@@ -214,8 +229,7 @@ function openConversation(id) {
   socket.emit("listener:open", id, (res) => {
     if (res?.ok && activeId === id) {
       receipts = res.receipts;
-      thread.setHistory(res.history, `<div class="emoji">🙂</div><strong>${escapeHtml(c.name)} joined</strong>
-        They haven't written yet. Say hi first!`);
+      thread.setHistory(res.history, emptyThreadHtml(c));
     }
   });
   if (!isTouch) el.input.focus();
@@ -250,6 +264,13 @@ function updateThreadHeader() {
   el.threadAvatar.classList.toggle("online", !!c.online);
 }
 
+const emptyThreadHtml = (c, cleared = false) =>
+  cleared
+    ? `<div class="emoji">🧹</div><strong>Chat cleared</strong>
+      All messages were deleted for you and ${escapeHtml(c?.name || "the visitor")}.`
+    : `<div class="emoji">🙂</div><strong>${escapeHtml(c?.name || "Visitor")} joined</strong>
+      They haven't written yet. Say hi first!`;
+
 function escapeHtml(s) {
   const d = document.createElement("div");
   d.textContent = s;
@@ -281,6 +302,14 @@ socket.on("receipts", (r) => {
   if (r.convId !== activeId) return;
   receipts = r;
   thread.refreshTicks();
+});
+
+// Messages were deleted (from this tab or another one): redraw the open chat without them
+socket.on("messages-deleted", (res) => {
+  if (res.convId !== activeId) return;
+  receipts = res.receipts;
+  thread.setHistory(res.history, emptyThreadHtml(convs.get(activeId), true));
+  scroller.reset();
 });
 
 socket.on("typing", ({ convId, typing: on }) => {
@@ -361,6 +390,89 @@ nameEl.form.addEventListener("submit", (e) => {
 
 // Renamed from another listener tab or device
 socket.on("listener-name", setMyName);
+
+/* ============ Delete messages (oldest first, for both sides) ============ */
+const del = {
+  dialog: $("delete-dialog"),
+  form: $("delete-form"),
+  info: $("delete-info"),
+  input: $("delete-count"),
+  hint: $("delete-hint"),
+  error: $("delete-error"),
+  confirm: $("delete-confirm"),
+};
+let delConv = null; // chat the dialog is for
+let delTotal = 0; // its message count when the dialog opened
+
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+// Number typed in the box, capped at the total (more than the total = all)
+function deleteCount() {
+  const n = Number(del.input.value);
+  return Number.isInteger(n) && n >= 1 ? Math.min(n, delTotal) : 0;
+}
+
+function updateDeleteHint() {
+  const n = deleteCount();
+  del.error.textContent = "";
+  del.confirm.disabled = !n;
+  if (!n) {
+    del.hint.textContent = `Enter a number from 1 to ${delTotal}.`;
+    del.confirm.textContent = "Delete";
+  } else if (n >= delTotal) {
+    del.hint.textContent = `The whole chat (all ${plural(delTotal, "message")}) will be deleted.`;
+    del.confirm.textContent = "Delete all";
+  } else {
+    del.hint.textContent = `Messages 1 to ${n} will be deleted. The newest ${delTotal - n} stay.`;
+    del.confirm.textContent = `Delete ${plural(n, "message")}`;
+  }
+}
+
+$("delete-btn").addEventListener("click", () => {
+  const id = activeId;
+  if (!id) return;
+  socket.timeout(8000).emit("listener:count", id, (err, res) => {
+    if (err || !res?.ok) return toast(err ? "Can't reach the server" : res.error);
+    if (activeId !== id) return; // switched chats meanwhile
+    if (!res.total) return toast("This chat has no messages");
+
+    delConv = id;
+    delTotal = res.total;
+    del.info.textContent = `Your chat with ${convs.get(id)?.name || "this visitor"} has ${plural(delTotal, "message")}.`;
+    del.input.max = delTotal;
+    del.input.value = "";
+    updateDeleteHint();
+    del.dialog.showModal();
+    del.input.focus();
+  });
+});
+
+del.input.addEventListener("input", updateDeleteHint);
+$("delete-all-btn").addEventListener("click", () => {
+  del.input.value = delTotal;
+  updateDeleteHint();
+  del.confirm.focus();
+});
+$("delete-cancel").addEventListener("click", () => del.dialog.close());
+
+del.form.addEventListener("submit", (e) => {
+  e.preventDefault();
+  const n = deleteCount();
+  if (!n) return;
+  // "All" also removes anything the visitor sent after the dialog opened
+  const payload = n >= delTotal ? { convId: delConv, all: true } : { convId: delConv, count: n };
+  del.confirm.disabled = true;
+
+  socket.timeout(8000).emit("listener:delete", payload, (err, res) => {
+    del.confirm.disabled = false;
+    if (err || !res?.ok) {
+      del.error.textContent = err ? "Can't reach the server. Try again." : res.error;
+      return;
+    }
+    del.dialog.close();
+    toast(res.left ? `Deleted ${plural(res.deleted, "message")}` : "Chat cleared");
+  });
+});
 
 /* ============ Copy visitor link ============ */
 async function copyLink() {

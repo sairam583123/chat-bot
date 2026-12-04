@@ -292,4 +292,5 @@ function opportunityClosed(o) {
   return new Date(o.deadline + "T23:59:59").getTime() < Date.now();
 }
 
-module.exports = { mount, init: store.init };
+// limit + sniffImage are also used by the chat's photo upload (server.js)
+module.exports = { mount, init: store.init, limit, sniffImage };

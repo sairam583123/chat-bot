@@ -95,6 +95,9 @@
           <h2 id="thread-name"></h2>
           <p id="thread-status" class="subtitle"></p>
         </div>
+        <button id="delete-btn" class="icon-btn icon-danger" aria-label="Delete messages" title="Delete messages">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6M10 11v6M14 11v6"/></svg>
+        </button>
       </header>
 
       <div id="messages" class="messages" aria-live="polite"></div>
@@ -105,6 +108,10 @@
       </button>
 
       <form id="composer" class="composer">
+        <button type="button" id="photo-btn" class="icon-btn attach-btn" aria-label="Send a photo" title="Send a photo (or paste one)">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/></svg>
+        </button>
+        <input type="file" id="photo-input" accept="image/*" hidden />
         <label for="message-input" class="sr-only">Reply</label>
         <textarea id="message-input" rows="1" placeholder="Reply" maxlength="1000" enterkeyhint="send"></textarea>
         <button type="submit" id="send-btn" class="send-btn" aria-label="Send" disabled>
@@ -113,6 +120,26 @@
       </form>
     </main>
   </div>
+
+  <!-- ===== Delete messages (oldest first, for both sides) ===== -->
+  <dialog id="delete-dialog" class="sheet" aria-labelledby="delete-title">
+    <form id="delete-form" novalidate>
+      <h3 id="delete-title">Delete messages</h3>
+      <p id="delete-info" class="sheet-text"></p>
+      <label for="delete-count" class="sheet-label">How many messages, from the top (oldest first)?</label>
+      <div class="sheet-row">
+        <input id="delete-count" type="number" min="1" step="1" inputmode="numeric" placeholder="e.g. 10" autocomplete="off" />
+        <button type="button" id="delete-all-btn" class="chip-btn">All</button>
+      </div>
+      <p id="delete-hint" class="sheet-hint"></p>
+      <p class="sheet-warn">Messages and their photos are deleted for you and the visitor, permanently. This can't be undone.</p>
+      <p id="delete-error" class="error" role="alert"></p>
+      <div class="sheet-actions">
+        <button type="button" id="delete-cancel" class="btn-ghost">Cancel</button>
+        <button type="submit" id="delete-confirm" class="btn-danger" disabled>Delete</button>
+      </div>
+    </form>
+  </dialog>
 
   <script src="/socket.io/socket.io.js"></script>
   <script src="common.js"></script>
