@@ -31,12 +31,27 @@ let activeId = null; // open conversation
 const convs = new Map(); // id -> summary
 const typing = new Set(); // convIds where the visitor is typing
 let receipts = null; // tick pointers of the open chat
+let selecting = false; // select mode: tick chats to delete them
+const selected = new Set(); // ticked chat ids
+let visibleIds = []; // chats shown in the list right now (after search)
 
 const thread = createThread(el.messages, {
   isMine: (m) => m.sender === "listener",
   avatarName: () => convs.get(activeId)?.name || "?",
   // My replies: blue when the visitor has read them
   tickFor: (m) => (receipts ? tickState(m.id, receipts.visitorRead, receipts.visitorDelivered) : "sent"),
+  onReply: (m) => reply.set(m),
+});
+
+// "Replying to …" bar: the next message (text or photo) quotes the chosen one
+const reply = Chat.setupReplyBar({
+  bar: $("reply-bar"),
+  name: $("reply-name"),
+  text: $("reply-text"),
+  thumb: $("reply-thumb"),
+  cancel: $("reply-cancel"),
+  input: el.input,
+  nameOf: thread.nameOf,
 });
 const scroller = attachScrollHelper(thread, el.messages, $("scroll-btn"), $("unread"));
 
@@ -44,7 +59,11 @@ const composer = setupComposer({
   form: $("composer"),
   input: el.input,
   sendBtn: $("send-btn"),
-  onSend: (text) => activeId && socket.emit("listener:message", { convId: activeId, text }),
+  onSend: (text) => {
+    if (!activeId) return;
+    socket.emit("listener:message", { convId: activeId, text, replyTo: reply.id() });
+    reply.clear();
+  },
   onTyping: (on) => activeId && socket.emit("listener:typing", { convId: activeId, typing: on }),
 });
 
@@ -56,9 +75,12 @@ setupPhotoPicker({
   getHeaders: () => {
     if (!activeId) return null;
     if (!socket.connected) return toast("Reconnecting… try again in a moment"), null;
-    return { "X-Socket-Id": socket.id, "X-Conv-Id": activeId };
+    const headers = { "X-Socket-Id": socket.id, "X-Conv-Id": activeId };
+    if (reply.id()) headers["X-Reply-To"] = String(reply.id());
+    return headers;
   },
   onError: toast,
+  onSent: () => reply.clear(),
 });
 
 /* ============ Login ============ */
@@ -113,6 +135,7 @@ function renderList() {
     .sort((a, b) => (b.lastAt ?? b.createdAt) - (a.lastAt ?? a.createdAt));
 
   el.list.innerHTML = "";
+  visibleIds = items.map((c) => c.id);
 
   if (!items.length) {
     el.list.appendChild(q ? emptySearch() : emptyInbox());
@@ -121,8 +144,15 @@ function renderList() {
   for (const c of items) {
     const li = document.createElement("li");
     const btn = document.createElement("button");
-    btn.className = "conv" + (c.id === activeId ? " active" : "") + (c.unread ? " has-unread" : "");
-    btn.addEventListener("click", () => openConversation(c.id));
+    const picked = selecting && selected.has(c.id);
+    btn.className =
+      "conv" +
+      (!selecting && c.id === activeId ? " active" : "") +
+      (c.unread ? " has-unread" : "") +
+      (selecting ? " selecting" : "") +
+      (picked ? " picked" : "");
+    if (selecting) btn.setAttribute("aria-pressed", String(picked));
+    btn.addEventListener("click", () => (selecting ? toggleSelect(c.id) : openConversation(c.id)));
 
     const main = document.createElement("div");
     main.className = "conv-main";
@@ -166,6 +196,13 @@ function renderList() {
     }
 
     main.append(top, bottom);
+    if (selecting) {
+      const check = document.createElement("span");
+      check.className = "conv-check";
+      check.setAttribute("aria-hidden", "true");
+      check.innerHTML = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 5 5 9-10"/></svg>`;
+      btn.append(check);
+    }
     btn.append(avatarEl(c.name, c.online ? "online" : ""), main);
     li.append(btn);
     el.list.appendChild(li);
@@ -209,7 +246,10 @@ function updateTitle() {
 function openConversation(id) {
   const c = convs.get(id);
   if (!c) return;
-  if (activeId !== id) composer.stopTyping(); // typing belongs to the previous chat
+  if (activeId !== id) {
+    composer.stopTyping(); // typing and a half-made reply belong to the previous chat
+    reply.clear();
+  }
 
   activeId = id;
   el.app.classList.add("has-active", "show-thread");
@@ -237,6 +277,7 @@ function openConversation(id) {
 
 function closeConversation() {
   composer.stopTyping();
+  reply.clear();
   el.app.classList.remove("show-thread");
   if (!MOBILE.matches) return;
   activeId = null; // on phones, leaving the chat means you are no longer reading it
@@ -310,6 +351,7 @@ socket.on("messages-deleted", (res) => {
   receipts = res.receipts;
   thread.setHistory(res.history, emptyThreadHtml(convs.get(activeId), true));
   scroller.reset();
+  if (reply.id() && !thread.has(reply.id())) reply.clear(); // the message being replied to is gone
 });
 
 socket.on("typing", ({ convId, typing: on }) => {
@@ -434,7 +476,7 @@ $("delete-btn").addEventListener("click", () => {
   socket.timeout(8000).emit("listener:count", id, (err, res) => {
     if (err || !res?.ok) return toast(err ? "Can't reach the server" : res.error);
     if (activeId !== id) return; // switched chats meanwhile
-    if (!res.total) return toast("This chat has no messages");
+    if (!res.total) return openDeleteChats([id]); // nothing to trim: offer to delete the chat itself
 
     delConv = id;
     delTotal = res.total;
@@ -473,6 +515,134 @@ del.form.addEventListener("submit", (e) => {
     toast(res.left ? `Deleted ${plural(res.deleted, "message")}` : "Chat cleared");
   });
 });
+
+/* ============ Delete whole chats (select mode) ============ */
+const sel = { bar: $("select-bar"), btn: $("select-btn"), count: $("select-count"), all: $("select-all"), del: $("select-delete") };
+
+function setSelecting(on) {
+  selecting = on;
+  selected.clear();
+  sel.bar.hidden = !on;
+  sel.btn.classList.toggle("on", on);
+  sel.btn.setAttribute("aria-pressed", String(on));
+  renderList();
+  updateSelectBar();
+}
+
+function toggleSelect(id) {
+  selected.has(id) ? selected.delete(id) : selected.add(id);
+  renderList();
+  updateSelectBar();
+}
+
+const allVisiblePicked = () => visibleIds.length > 0 && visibleIds.every((id) => selected.has(id));
+
+function updateSelectBar() {
+  const n = selected.size;
+  sel.count.textContent = n ? `${n} selected` : "Tap chats to select";
+  sel.del.disabled = !n;
+  sel.del.textContent = n ? `Delete (${n})` : "Delete";
+  sel.all.textContent = allVisiblePicked() ? "Clear" : "Select all";
+  sel.all.disabled = !visibleIds.length;
+}
+
+sel.btn.addEventListener("click", () => setSelecting(!selecting));
+$("select-cancel").addEventListener("click", () => setSelecting(false));
+sel.all.addEventListener("click", () => {
+  const clear = allVisiblePicked();
+  visibleIds.forEach((id) => (clear ? selected.delete(id) : selected.add(id))); // "all" = what the search shows
+  renderList();
+  updateSelectBar();
+});
+sel.del.addEventListener("click", () => openDeleteChats([...selected]));
+el.search.addEventListener("input", () => selecting && updateSelectBar());
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && selecting && !document.querySelector("dialog[open]")) setSelecting(false);
+});
+
+// Confirm dialog (also used for one chat from the 🗑 dialog)
+const dc = {
+  dialog: $("delete-chats-dialog"),
+  form: $("delete-chats-form"),
+  title: $("delete-chats-title"),
+  names: $("delete-chats-names"),
+  error: $("delete-chats-error"),
+  confirm: $("delete-chats-confirm"),
+};
+let dcIds = [];
+const NAMES_SHOWN = 8;
+
+function openDeleteChats(ids) {
+  dcIds = ids.filter((id) => convs.has(id));
+  if (!dcIds.length) return;
+  const n = dcIds.length;
+  dc.title.textContent = n === 1 ? `Delete chat with ${convs.get(dcIds[0]).name}?` : `Delete ${n} chats?`;
+  dc.names.innerHTML = "";
+  for (const id of dcIds.slice(0, NAMES_SHOWN)) {
+    const li = document.createElement("li");
+    const name = document.createElement("span");
+    name.textContent = convs.get(id).name;
+    li.append(avatarEl(convs.get(id).name), name);
+    dc.names.append(li);
+  }
+  if (n > NAMES_SHOWN) {
+    const more = document.createElement("li");
+    more.className = "more";
+    more.textContent = `+ ${n - NAMES_SHOWN} more`;
+    dc.names.append(more);
+  }
+  dc.error.textContent = "";
+  dc.confirm.disabled = false;
+  dc.confirm.textContent = n === 1 ? "Delete chat" : `Delete ${n} chats`;
+  dc.dialog.showModal();
+  $("delete-chats-cancel").focus(); // the safe button gets focus, not Delete
+}
+
+$("delete-chats-cancel").addEventListener("click", () => dc.dialog.close());
+
+dc.form.addEventListener("submit", (e) => {
+  e.preventDefault();
+  dc.confirm.disabled = true;
+  socket.timeout(10000).emit("listener:delete-chats", { ids: dcIds }, (err, res) => {
+    dc.confirm.disabled = false;
+    if (err || !res?.ok) {
+      dc.error.textContent = err ? "Can't reach the server. Try again." : res.error;
+      return;
+    }
+    dc.dialog.close();
+    if (selecting) setSelecting(false);
+    toast(res.deleted === 1 ? "Chat deleted" : `Deleted ${res.deleted} chats`);
+  });
+});
+
+// "Delete whole chat" inside the delete-messages dialog
+$("delete-whole-chat").addEventListener("click", () => {
+  del.dialog.close();
+  openDeleteChats([delConv]);
+});
+
+// Chats deleted (from this tab or another one): drop them from the list, close the open one
+socket.on("conversations-removed", (ids) => {
+  for (const id of ids) {
+    convs.delete(id);
+    typing.delete(id);
+    selected.delete(id);
+    if (id === activeId) leaveDeletedChat();
+  }
+  renderList();
+  if (selecting) updateSelectBar();
+});
+
+function leaveDeletedChat() {
+  composer.stopTyping();
+  reply.clear();
+  if (del.dialog.open) del.dialog.close();
+  activeId = null;
+  receipts = null;
+  el.messages.innerHTML = "";
+  el.app.classList.remove("has-active", "show-thread");
+  if (history.state?.thread) history.back(); // phones: the back button shouldn't reopen it
+}
 
 /* ============ Copy visitor link ============ */
 async function copyLink() {

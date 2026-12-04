@@ -70,6 +70,18 @@ async function publishMessage(msg) {
   await pushReceipts(convId);
 }
 
+// The listener may have deleted this visitor's whole chat while they were online:
+// their next message starts it again (it shows up in the inbox as a new chat).
+async function ensureVisitorChat(convId, name) {
+  if (!(await db.conversationExists(convId))) await db.upsertConversation(convId, name || "Visitor");
+}
+
+// A reply must quote a message of the same chat; anything else is sent as a normal message
+async function replyQuote(convId, replyTo) {
+  const id = Number(replyTo);
+  return Number.isInteger(id) && id > 0 ? db.getQuote(convId, id) : null;
+}
+
 /* ---------------- Photos in chats ---------------- */
 // Upload = raw image bytes over HTTP (socket messages stay small). The sender proves who they
 // are with their live socket id: a visitor posts into their own chat, a listener into X-Conv-Id.
@@ -83,7 +95,7 @@ function photoSender(req, res, next) {
   if (!role) return res.status(401).json({ error: "Chat not connected. Wait a moment and try again." });
   const convId = role === "listener" ? String(req.get("X-Conv-Id") || "").toLowerCase() : s.data.convId;
   if (!UUID_RE.test(convId)) return res.status(400).json({ error: "Open a chat first" });
-  req.chat = { sender: role, convId };
+  req.chat = { sender: role, convId, name: s.data.name };
   role === "listener" ? next() : visitorPhotoLimit(req, res, next);
 }
 
@@ -96,14 +108,16 @@ app.post(
     const bytes = Buffer.isBuffer(req.body) ? req.body : null;
     const mime = bytes && site.sniffImage(bytes); // real file type from its first bytes
     if (!mime) return res.status(400).json({ error: "Please send a JPG, PNG, WebP or GIF photo" });
-    if (!(await db.conversationExists(convId))) return res.status(404).json({ error: "Chat not found" });
+    if (sender === "visitor") await ensureVisitorChat(convId, req.chat.name);
+    else if (!(await db.conversationExists(convId))) return res.status(404).json({ error: "Chat not found" });
 
     // Width x height from the browser, only used to reserve the photo's space in the chat
     const [w, h] = String(req.get("X-Image-Size") || "").split("x").map(Number);
     const ok = (n) => Number.isInteger(n) && n > 0 && n <= 10000;
     const size = ok(w) && ok(h) ? { width: w, height: h } : { width: null, height: null };
 
-    const msg = await db.saveMessage(convId, sender, "", { mime, bytes, ...size });
+    const quote = await replyQuote(convId, req.get("X-Reply-To")); // photo sent as a reply
+    const msg = await db.saveMessage(convId, sender, "", { mime, bytes, ...size }, quote);
     await publishMessage(msg);
     res.json({ ok: true, id: msg.id });
   }),
@@ -153,6 +167,7 @@ io.on("connection", (socket) => {
 
     socket.data.role = "visitor";
     socket.data.convId = conv.id;
+    socket.data.name = conv.name;
     socket.join(convRoom(conv.id));
     visitorTabs.set(conv.id, (visitorTabs.get(conv.id) || 0) + 1);
     await db.markDelivered(conv.id, "visitor"); // they're online: listener's replies reached them
@@ -170,11 +185,15 @@ io.on("connection", (socket) => {
     await pushReceipts(conv.id);
   }));
 
-  socket.on("visitor:message", safe(async (rawText) => {
+  // { text, replyTo? } (older pages send just the text)
+  socket.on("visitor:message", safe(async (data) => {
     if (!isVisitor()) return;
+    const { text: rawText, replyTo } = typeof data === "string" ? { text: data } : data || {};
     const text = clean(rawText, 1000);
     if (!text) return;
-    await publishMessage(await db.saveMessage(socket.data.convId, "visitor", text));
+    const convId = socket.data.convId;
+    await ensureVisitorChat(convId, socket.data.name);
+    await publishMessage(await db.saveMessage(convId, "visitor", text, null, await replyQuote(convId, replyTo)));
   }));
 
   // The visitor has the chat open and visible: everything so far is read
@@ -238,7 +257,8 @@ io.on("connection", (socket) => {
     const text = clean(data?.text, 1000);
     if (!UUID_RE.test(convId || "") || !text || !(await db.conversationExists(convId))) return;
 
-    await publishMessage(await db.saveMessage(convId, "listener", text));
+    const quote = await replyQuote(convId, data?.replyTo);
+    await publishMessage(await db.saveMessage(convId, "listener", text, null, quote));
   }));
 
   /* ----- Delete messages (for both sides) ----- */
@@ -263,6 +283,21 @@ io.on("connection", (socket) => {
     io.to(convRoom(convId)).to(LISTENERS).emit("messages-deleted", update);
     await pushSummary(convId); // inbox row: new last message / unread count
     ack?.({ ok: true, deleted, left: await db.countMessages(convId) });
+  }));
+
+  // Delete whole chats ({ ids: [convId, ...] }): conversation, messages and photos.
+  // The visitors' open chats are emptied; every inbox tab drops them from the list.
+  socket.on("listener:delete-chats", safe(async (data, ack) => {
+    if (!isListener()) return ack?.({ ok: false, error: "Not allowed" });
+    const ids = [...new Set((Array.isArray(data?.ids) ? data.ids : []).map((id) => String(id).toLowerCase()))]
+      .filter((id) => UUID_RE.test(id))
+      .slice(0, 500);
+    if (!ids.length) return ack?.({ ok: false, error: "Pick at least one chat" });
+
+    const deleted = await db.deleteConversations(ids);
+    for (const id of ids) io.to(convRoom(id)).emit("chat-deleted", { convId: id });
+    io.to(LISTENERS).emit("conversations-removed", ids);
+    ack?.({ ok: true, deleted });
   }));
 
   socket.on("listener:typing", (data) => {

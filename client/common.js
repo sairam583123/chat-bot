@@ -139,7 +139,7 @@ window.Chat = (() => {
 
   // Attach button + hidden file input + paste into the message box.
   // getHeaders() -> extra request headers (who is sending), or null to cancel.
-  function setupPhotoPicker({ button, input, textarea, getHeaders, onError }) {
+  function setupPhotoPicker({ button, input, textarea, getHeaders, onError, onSent }) {
     let busy = false;
 
     async function send(file) {
@@ -163,6 +163,7 @@ window.Chat = (() => {
         }
         if (!res.ok) throw new Error((await res.json().catch(() => null))?.error || "Couldn't send the photo");
         // The photo arrives back as a normal "message" event, like a text message
+        onSent?.();
       } catch (err) {
         onError(err.message || "Couldn't send the photo");
       } finally {
@@ -248,19 +249,109 @@ window.Chat = (() => {
     return btn;
   }
 
+  /* ---------- Replies ---------- */
+  const REPLY_SVG = `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>`;
+  const quoteText = (q) => q.text || (q.imageId || q.image ? "📷 Photo" : "");
+
   /* ---------- Message thread ---------- */
   // isMine(msg) -> boolean, avatarName(msg) -> name for the other side's avatar,
-  // tickFor(msg) -> "sent" | "delivered" | "read" for my own messages
-  function createThread(container, { isMine, avatarName, tickFor }) {
+  // tickFor(msg) -> "sent" | "delivered" | "read" for my own messages,
+  // onReply(msg) -> the user chose to reply to msg (reply button or swipe right)
+  function createThread(container, { isMine, avatarName, tickFor, onReply }) {
     let lastMsg = null;
     let lastRow = null;
     let ticks = []; // { msg, span } for my messages, so ticks can update later
+    let byId = new Map(); // message id -> msg, for replies
 
     const isNearBottom = () =>
       container.scrollHeight - container.scrollTop - container.clientHeight < 120;
 
     const scrollToBottom = (smooth = true) =>
       container.scrollTo({ top: container.scrollHeight, behavior: smooth ? "smooth" : "instant" });
+
+    // "You" for my messages, otherwise the other person's name
+    const nameOf = (sender) => (isMine({ sender }) ? "You" : avatarName({ sender }));
+
+    // Scroll to a message and flash it (tapping a quote)
+    function jumpTo(id) {
+      const row = container.querySelector(`.row[data-id="${Number(id)}"]`);
+      if (!row) return;
+      row.scrollIntoView({ block: "center", behavior: "smooth" });
+      row.classList.remove("flash");
+      void row.offsetWidth; // restart the animation
+      row.classList.add("flash");
+      setTimeout(() => row.classList.remove("flash"), 1400);
+    }
+
+    // The quoted message at the top of a reply bubble
+    function quoteEl(q) {
+      const box = document.createElement("button");
+      box.type = "button";
+      box.className = "quote" + (q.deleted ? " deleted" : "");
+      if (q.deleted) {
+        box.textContent = "🚫 Original message was deleted";
+        box.disabled = true;
+        return box;
+      }
+      const body = document.createElement("span");
+      body.className = "quote-body";
+      const name = document.createElement("span");
+      name.className = "quote-name";
+      name.textContent = nameOf(q.sender);
+      const text = document.createElement("span");
+      text.className = "quote-text";
+      text.textContent = quoteText(q);
+      body.append(name, text);
+      box.append(body);
+      if (q.imageId) {
+        const img = document.createElement("img");
+        img.className = "quote-thumb";
+        img.alt = "";
+        img.src = "/chat/photo/" + encodeURIComponent(q.imageId);
+        img.addEventListener("error", () => img.remove());
+        box.append(img);
+      }
+      box.setAttribute("aria-label", `Reply to ${name.textContent}: ${text.textContent}. Show message`);
+      box.addEventListener("click", () => jumpTo(q.id));
+      return box;
+    }
+
+    // Swipe a message to the right to reply (phones)
+    let swipe = null;
+    const SWIPE_AT = 56; // px
+    container.addEventListener("pointerdown", (e) => {
+      if (!onReply || e.pointerType !== "touch") return;
+      const row = e.target.closest(".row[data-id]");
+      if (row) swipe = { row, x: e.clientX, y: e.clientY, dx: 0, on: false };
+    });
+    container.addEventListener("pointermove", (e) => {
+      if (!swipe) return;
+      const dx = e.clientX - swipe.x;
+      const dy = e.clientY - swipe.y;
+      if (!swipe.on) {
+        if (Math.abs(dy) > 12 || dx < -12) return void (swipe = null); // scrolling, not swiping
+        if (dx < 12) return;
+        swipe.on = true;
+        swipe.row.classList.add("swiping");
+      }
+      swipe.dx = Math.max(0, Math.min(dx, 90));
+      swipe.row.style.transform = `translateX(${swipe.dx}px)`;
+      swipe.row.classList.toggle("swipe-ready", swipe.dx >= SWIPE_AT);
+    });
+    const endSwipe = () => {
+      if (!swipe) return;
+      const { row, dx, on } = swipe;
+      swipe = null;
+      if (!on) return;
+      row.classList.remove("swiping", "swipe-ready");
+      row.style.transform = "";
+      if (dx >= SWIPE_AT) {
+        if (navigator.userActivation?.hasBeenActive) navigator.vibrate?.(10); // tiny buzz on phones
+        onReply(byId.get(Number(row.dataset.id)));
+      }
+    };
+    container.addEventListener("pointerup", endSwipe);
+    container.addEventListener("pointercancel", endSwipe);
 
     function showEmpty(html) {
       const e = document.createElement("div");
@@ -287,9 +378,12 @@ window.Chat = (() => {
 
       const row = document.createElement("div");
       row.className = "row" + (mine ? " mine" : "") + (cont ? " cont" : "") + (animate ? " new" : "");
+      row.dataset.id = msg.id;
+      byId.set(msg.id, msg);
 
       const bubble = document.createElement("div");
       bubble.className = "bubble" + (msg.image ? " photo" : "");
+      if (msg.replyTo) bubble.append(quoteEl(msg.replyTo));
       if (msg.image) bubble.append(photoEl(msg.image));
       if (msg.text) {
         const text = document.createElement("div");
@@ -311,6 +405,19 @@ window.Chat = (() => {
       if (mine) row.append(bubble);
       else row.append(avatarEl(avatarName(msg)), bubble);
 
+      // Reply button next to the bubble (shows on hover / focus)
+      if (onReply) {
+        const replyBtn = document.createElement("button");
+        replyBtn.type = "button";
+        replyBtn.className = "reply-btn";
+        replyBtn.title = "Reply";
+        replyBtn.setAttribute("aria-label", "Reply");
+        replyBtn.innerHTML = REPLY_SVG;
+        replyBtn.addEventListener("pointerdown", (e) => e.preventDefault()); // keep the keyboard as it is
+        replyBtn.addEventListener("click", () => onReply(msg));
+        row.append(replyBtn);
+      }
+
       if (cont && lastRow) lastRow.classList.add("has-next");
       container.appendChild(row);
       lastMsg = msg;
@@ -322,6 +429,7 @@ window.Chat = (() => {
       lastMsg = null;
       lastRow = null;
       ticks = [];
+      byId = new Map();
       if (!history.length && emptyHtml) showEmpty(emptyHtml);
       history.forEach((m) => render(m));
       scrollToBottom(false);
@@ -332,7 +440,42 @@ window.Chat = (() => {
       if (tickFor) ticks.forEach(({ msg, span }) => setTick(span, tickFor(msg)));
     }
 
-    return { render, setHistory, isNearBottom, scrollToBottom, refreshTicks };
+    return { render, setHistory, isNearBottom, scrollToBottom, refreshTicks, nameOf, has: (id) => byId.has(id) };
+  }
+
+  /* ---------- "Replying to …" bar above the message box ---------- */
+  // Elements: bar, name, text, thumb (img), cancel button; input = the message textarea.
+  // nameOf(sender) -> "You" / the other person's name.
+  function setupReplyBar({ bar, name, text, thumb, cancel, input, nameOf }) {
+    let current = null;
+
+    function set(msg) {
+      if (!msg) return;
+      current = msg;
+      name.textContent = "Replying to " + nameOf(msg.sender);
+      text.textContent = quoteText(msg);
+      thumb.hidden = !msg.image;
+      if (msg.image) thumb.src = "/chat/photo/" + encodeURIComponent(msg.image.id);
+      bar.hidden = false;
+      input.focus();
+    }
+    function clear() {
+      current = null;
+      bar.hidden = true;
+      thumb.removeAttribute("src");
+    }
+
+    cancel.addEventListener("pointerdown", (e) => e.preventDefault());
+    cancel.addEventListener("click", clear);
+    // Esc in the message box cancels the reply first (not the whole chat popup)
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && current) {
+        e.stopPropagation();
+        clear();
+      }
+    });
+
+    return { set, clear, id: () => current?.id ?? null };
   }
 
   /* ---------- "New messages" scroll button ---------- */
@@ -423,6 +566,6 @@ window.Chat = (() => {
 
   return {
     store, isTouch, avatarEl, shortTime, createThread, attachScrollHelper, setupComposer, setupPhotoPicker,
-    setTick, tickState,
+    setupReplyBar, setTick, tickState,
   };
 })();

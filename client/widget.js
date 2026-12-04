@@ -138,6 +138,21 @@
     badge.textContent = unread > 99 ? "99+" : unread;
   }
 
+  // Unread replies also show in the tab title, like the listener inbox:
+  // "(2) New message · Page title", so a visitor on another tab can see you replied.
+  let baseTitle = document.title;
+  let shownTitle = null; // the title we last set
+  function showTitle() {
+    if (document.title !== shownTitle) baseTitle = document.title; // the page changed its own title
+    if (unread > 0) {
+      shownTitle = `(${unread > 99 ? "99+" : unread}) New message · ${baseTitle}`;
+      document.title = shownTitle;
+    } else if (shownTitle !== null) {
+      if (document.title === shownTitle) document.title = baseTitle;
+      shownTitle = null;
+    }
+  }
+
   function setOpen(value) {
     if (open === value) return;
     open = value;
@@ -164,6 +179,7 @@
     if (e.data.type === "unread") {
       unread = Math.max(0, Number(e.data.count) || 0);
       showBadge();
+      showTitle();
     }
   });
 

@@ -39,6 +39,9 @@
     <aside class="inbox">
       <div class="inbox-head">
         <h1>Chats</h1>
+        <button id="select-btn" class="icon-btn" aria-label="Select chats to delete" title="Select chats">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="m8 12 3 3 5-6"/></svg>
+        </button>
         <button id="copy-link-btn" class="icon-btn" aria-label="Copy visitor link" title="Copy visitor link">
           <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
         </button>
@@ -74,6 +77,16 @@
         <input id="search" type="search" placeholder="Search by name" autocomplete="off" />
       </div>
 
+      <!-- Select mode: tick chats, then delete them completely -->
+      <div id="select-bar" class="select-bar" hidden>
+        <button type="button" id="select-cancel" class="icon-btn" aria-label="Stop selecting" title="Cancel">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+        <span id="select-count" class="select-count">Tap chats to select</span>
+        <button type="button" id="select-all" class="chip-btn small">Select all</button>
+        <button type="button" id="select-delete" class="btn-danger small" disabled>Delete</button>
+      </div>
+
       <div id="banner" class="banner hidden">Reconnecting…</div>
 
       <ul id="conv-list" class="conv-list"></ul>
@@ -107,6 +120,17 @@
         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>
       </button>
 
+      <div id="reply-bar" class="reply-bar" hidden>
+        <div class="reply-bar-body">
+          <span id="reply-name" class="reply-name"></span>
+          <span id="reply-text" class="reply-text"></span>
+        </div>
+        <img id="reply-thumb" class="reply-thumb" alt="" hidden />
+        <button type="button" id="reply-cancel" class="icon-btn" aria-label="Cancel reply" title="Cancel reply">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+
       <form id="composer" class="composer">
         <button type="button" id="photo-btn" class="icon-btn attach-btn" aria-label="Send a photo" title="Send a photo (or paste one)">
           <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/></svg>
@@ -135,8 +159,23 @@
       <p class="sheet-warn">Messages and their photos are deleted for you and the visitor, permanently. This can't be undone.</p>
       <p id="delete-error" class="error" role="alert"></p>
       <div class="sheet-actions">
+        <button type="button" id="delete-whole-chat" class="btn-link-danger">Delete whole chat</button>
         <button type="button" id="delete-cancel" class="btn-ghost">Cancel</button>
         <button type="submit" id="delete-confirm" class="btn-danger" disabled>Delete</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- ===== Delete whole chats (one or many) ===== -->
+  <dialog id="delete-chats-dialog" class="sheet" aria-labelledby="delete-chats-title">
+    <form id="delete-chats-form" novalidate>
+      <h3 id="delete-chats-title">Delete chats</h3>
+      <ul id="delete-chats-names" class="sheet-names"></ul>
+      <p class="sheet-warn">Each chat is removed from your inbox with all its messages and photos, for you and for the visitor, permanently. If they write again, it starts as a new chat.</p>
+      <p id="delete-chats-error" class="error" role="alert"></p>
+      <div class="sheet-actions">
+        <button type="button" id="delete-chats-cancel" class="btn-ghost">Cancel</button>
+        <button type="submit" id="delete-chats-confirm" class="btn-danger">Delete</button>
       </div>
     </form>
   </dialog>

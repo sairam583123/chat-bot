@@ -68,6 +68,9 @@ async function init() {
       created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
     );
     CREATE INDEX IF NOT EXISTS chat_messages_conv_idx ON chat_messages (conversation_id, id);
+    -- Reply to a message: the id of the quoted message. No foreign key on purpose: when the
+    -- original is deleted the reply stays and shows "Original message was deleted".
+    ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS reply_to BIGINT;
 
     -- Photos sent in chats (one per photo message). Deleting the message deletes the photo.
     CREATE TABLE IF NOT EXISTS chat_media (
@@ -257,49 +260,88 @@ async function getReceipts(convId) {
 
 /* ================= Messages ================= */
 
-// photo (optional) = { mime, bytes, width, height }: a photo message, saved in one statement
-async function saveMessage(convId, sender, text, photo = null) {
+/* ----- Replies: a message can quote an earlier message of the same chat -----
+   Quote shape sent to the browsers: { id, sender, text (first 200 chars), imageId }
+   or { id, deleted: true } when the original was deleted. */
+const QUOTE_MAX = 200;
+
+const memQuote = (convId, id) => {
+  const m = (mem.messages.get(convId) || []).find((x) => x.id === id);
+  return m && { id: m.id, sender: m.sender, text: m.text.slice(0, QUOTE_MAX), imageId: m.image?.id ?? null };
+};
+
+// In-memory messages keep only replyToId; the quote is looked up when read (so deletes show)
+function memOut(convId, m) {
+  const { replyToId, ...msg } = m;
+  if (replyToId) msg.replyTo = memQuote(convId, replyToId) || { id: replyToId, deleted: true };
+  return msg;
+}
+
+// The message `id` of chat `convId` as a quote, or null if it isn't in that chat
+async function getQuote(convId, id) {
+  if (!pool) return memQuote(convId, id) || null;
+  const { rows } = await pool.query(
+    `SELECT r.id, r.sender, left(r.text, ${QUOTE_MAX}) AS text, p.id AS image_id
+       FROM chat_messages r LEFT JOIN chat_media p ON p.message_id = r.id
+      WHERE r.id = $1 AND r.conversation_id = $2`,
+    [id, convId]
+  );
+  const r = rows[0];
+  return r ? { id: Number(r.id), sender: r.sender, text: r.text, imageId: r.image_id || null } : null;
+}
+
+// photo (optional) = { mime, bytes, width, height }: a photo message, saved in one statement.
+// quote (optional) = getQuote() result: this message is a reply to it.
+async function saveMessage(convId, sender, text, photo = null, quote = null) {
   if (!pool) {
     const msg = { id: mem.nextId++, convId, sender, text, time: Date.now() };
+    if (quote) msg.replyToId = quote.id;
     if (photo) {
       const id = crypto.randomUUID();
       mem.photos.set(id, { mime: photo.mime, bytes: photo.bytes });
       msg.image = { id, w: photo.width, h: photo.height };
     }
     mem.messages.get(convId).push(msg);
-    return msg;
+    return memOut(convId, msg);
   }
+  const replyTo = quote?.id ?? null;
+  let rows;
   if (!photo) {
-    const { rows } = await pool.query(
-      `INSERT INTO chat_messages (conversation_id, sender, text) VALUES ($1, $2, $3)
+    ({ rows } = await pool.query(
+      `INSERT INTO chat_messages (conversation_id, sender, text, reply_to) VALUES ($1, $2, $3, $4)
        RETURNING id, conversation_id, sender, text, created_at`,
-      [convId, sender, text]
-    );
-    return toMessage(rows[0]);
+      [convId, sender, text, replyTo]
+    ));
+  } else {
+    ({ rows } = await pool.query(
+      `WITH msg AS (
+         INSERT INTO chat_messages (conversation_id, sender, text, reply_to) VALUES ($1::uuid, $2, $3, $10::bigint)
+         RETURNING id, conversation_id, sender, text, created_at
+       ), photo AS (
+         INSERT INTO chat_media (id, conversation_id, message_id, mime, bytes, size, width, height)
+         SELECT $4::uuid, $1::uuid, msg.id, $5::varchar, $6::bytea, $7::int, $8::int, $9::int FROM msg
+         RETURNING id, width, height
+       )
+       SELECT msg.*, photo.id AS image_id, photo.width AS image_w, photo.height AS image_h FROM msg, photo`,
+      [convId, sender, text, crypto.randomUUID(), photo.mime, photo.bytes, photo.bytes.length, photo.width, photo.height, replyTo]
+    ));
   }
-  const { rows } = await pool.query(
-    `WITH msg AS (
-       INSERT INTO chat_messages (conversation_id, sender, text) VALUES ($1::uuid, $2, $3)
-       RETURNING id, conversation_id, sender, text, created_at
-     ), photo AS (
-       INSERT INTO chat_media (id, conversation_id, message_id, mime, bytes, size, width, height)
-       SELECT $4::uuid, $1::uuid, msg.id, $5::varchar, $6::bytea, $7::int, $8::int, $9::int FROM msg
-       RETURNING id, width, height
-     )
-     SELECT msg.*, photo.id AS image_id, photo.width AS image_w, photo.height AS image_h FROM msg, photo`,
-    [convId, sender, text, crypto.randomUUID(), photo.mime, photo.bytes, photo.bytes.length, photo.width, photo.height]
-  );
-  return toMessage(rows[0]);
+  const msg = toMessage(rows[0]);
+  if (quote) msg.replyTo = quote;
+  return msg;
 }
 
 async function getMessages(convId) {
-  if (!pool) return (mem.messages.get(convId) || []).slice(-HISTORY_LIMIT);
+  if (!pool) return (mem.messages.get(convId) || []).slice(-HISTORY_LIMIT).map((m) => memOut(convId, m));
   const { rows } = await pool.query(
     `SELECT * FROM (
-       SELECT m.id, m.conversation_id, m.sender, m.text, m.created_at,
-              p.id AS image_id, p.width AS image_w, p.height AS image_h
+       SELECT m.id, m.conversation_id, m.sender, m.text, m.created_at, m.reply_to,
+              p.id AS image_id, p.width AS image_w, p.height AS image_h,
+              r.id AS r_id, r.sender AS r_sender, left(r.text, ${QUOTE_MAX}) AS r_text, rp.id AS r_image_id
          FROM chat_messages m
          LEFT JOIN chat_media p ON p.message_id = m.id
+         LEFT JOIN chat_messages r ON r.id = m.reply_to AND r.conversation_id = m.conversation_id
+         LEFT JOIN chat_media rp ON rp.message_id = r.id
         WHERE m.conversation_id = $1 ORDER BY m.id DESC LIMIT $2
      ) t ORDER BY id`,
     [convId, HISTORY_LIMIT]
@@ -340,6 +382,23 @@ async function deleteOldestMessages(convId, count) {
   return rowCount;
 }
 
+// Delete whole chats: the conversation, all its messages and photos. Returns how many chats.
+async function deleteConversations(ids) {
+  if (!pool) {
+    let n = 0;
+    for (const id of ids) {
+      if (!mem.conversations.delete(id)) continue;
+      n++;
+      for (const m of mem.messages.get(id) || []) if (m.image) mem.photos.delete(m.image.id);
+      mem.messages.delete(id);
+    }
+    return n;
+  }
+  // chat_messages and chat_media rows go too (ON DELETE CASCADE)
+  const { rowCount } = await pool.query("DELETE FROM conversations WHERE id = ANY($1::uuid[])", [ids]);
+  return rowCount;
+}
+
 function toMessage(row) {
   const msg = {
     id: Number(row.id),
@@ -349,6 +408,11 @@ function toMessage(row) {
     time: new Date(row.created_at).getTime(),
   };
   if (row.image_id) msg.image = { id: row.image_id, w: row.image_w, h: row.image_h };
+  if (row.reply_to) {
+    msg.replyTo = row.r_id
+      ? { id: Number(row.r_id), sender: row.r_sender, text: row.r_text, imageId: row.r_image_id || null }
+      : { id: Number(row.reply_to), deleted: true }; // the original was deleted
+  }
   return msg;
 }
 
@@ -383,7 +447,9 @@ module.exports = {
   getReceipts,
   saveMessage,
   getMessages,
+  getQuote,
   getPhoto,
   countMessages,
   deleteOldestMessages,
+  deleteConversations,
 };

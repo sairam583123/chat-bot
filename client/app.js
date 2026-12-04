@@ -31,8 +31,12 @@ let listenerMsgIds = []; // ids of the listener's replies, to count unread ones
 const EMBED = document.documentElement.classList.contains("embed");
 let panelOpen = !EMBED;
 const toWidget = (type, data = {}) => EMBED && parent.postMessage({ source: "mini-chat", type, ...data }, "*");
-const sendUnread = () =>
-  toWidget("unread", { count: listenerMsgIds.filter((id) => id > receipts.visitorRead).length });
+const BASE_TITLE = document.title;
+const sendUnread = () => {
+  const count = listenerMsgIds.filter((id) => id > receipts.visitorRead).length;
+  toWidget("unread", { count }); // the website popup shows it on its badge and tab title
+  if (!EMBED) document.title = (count ? `(${count > 99 ? "99+" : count}) ` : "") + BASE_TITLE; // the /chat page's own tab
+};
 
 const EMPTY_HTML = `<div class="emoji">👋</div><strong>Say hello!</strong>
   Your chat is private. Only the listener can read it.`;
@@ -42,6 +46,18 @@ const thread = createThread(el.messages, {
   avatarName: () => el.listenerName.textContent,
   // My messages: blue when the listener has read them
   tickFor: (m) => tickState(m.id, receipts.listenerRead, receipts.listenerDelivered),
+  onReply: (m) => reply.set(m),
+});
+
+// "Replying to …" bar: the next message (text or photo) quotes the chosen one
+const reply = Chat.setupReplyBar({
+  bar: $("reply-bar"),
+  name: $("reply-name"),
+  text: $("reply-text"),
+  thumb: $("reply-thumb"),
+  cancel: $("reply-cancel"),
+  input: $("message-input"),
+  nameOf: thread.nameOf,
 });
 
 // Show/refresh a chat's history and receipts (used on join and on reconnect)
@@ -69,7 +85,10 @@ setupComposer({
   form: $("composer"),
   input: $("message-input"),
   sendBtn: $("send-btn"),
-  onSend: (text) => socket.emit("visitor:message", text),
+  onSend: (text) => {
+    socket.emit("visitor:message", { text, replyTo: reply.id() });
+    reply.clear();
+  },
   onTyping: (on) => socket.emit("visitor:typing", on),
 });
 
@@ -81,9 +100,10 @@ Chat.setupPhotoPicker({
   getHeaders: () => {
     if (!me) return null;
     if (!socket.connected) return toast("Reconnecting… try again in a moment"), null;
-    return { "X-Socket-Id": socket.id };
+    return reply.id() ? { "X-Socket-Id": socket.id, "X-Reply-To": String(reply.id()) } : { "X-Socket-Id": socket.id };
   },
   onError: toast,
+  onSent: () => reply.clear(),
 });
 
 function toast(text) {
@@ -206,6 +226,15 @@ socket.on("receipts", (r) => {
 socket.on("messages-deleted", (res) => {
   if (!me || res.convId !== me.id) return;
   loadChat(res);
+  scroller.reset();
+  if (reply.id() && !thread.has(reply.id())) reply.clear(); // the message being replied to is gone
+});
+
+// The listener deleted this whole chat: empty it. Writing again starts a fresh chat.
+socket.on("chat-deleted", ({ convId }) => {
+  if (!me || convId !== me.id) return;
+  reply.clear();
+  loadChat({ history: [], receipts: { listenerRead: 0, listenerDelivered: 0, visitorRead: 0, visitorDelivered: 0 } });
   scroller.reset();
 });
 
